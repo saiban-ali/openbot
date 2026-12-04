@@ -29,6 +29,7 @@ import {
   uiBlockFallbackQuestions,
 } from "@openbot/contracts/ui-blocks";
 import { sourceText } from "@openbot/i18n/source";
+import { redactSecrets } from "@openbot/logging";
 import type { SavedApiKey } from "../agent-api-keys";
 import type { BrowserToolArguments } from "../browser-tools";
 import { type DynamicToolResult, getArray, getRecord, getString, isRecord } from "../protocol";
@@ -135,15 +136,49 @@ export function promptQuestions(params: unknown): AgentPromptQuestion[] {
     }));
 }
 
+const CODEX_MCP_TOOL_CALL_APPROVAL_KIND = "mcp_tool_call";
+const MCP_APPROVAL_INPUT_LIMIT = 1000;
+
+export function cutApprovalInput(text: string): string {
+  if (text.length <= MCP_APPROVAL_INPUT_LIMIT) return text;
+  const code = text.charCodeAt(MCP_APPROVAL_INPUT_LIMIT - 1);
+  const end = code >= 0xd800 && code <= 0xdbff ? MCP_APPROVAL_INPUT_LIMIT - 1 : MCP_APPROVAL_INPUT_LIMIT;
+  return `${text.slice(0, end)}…`;
+}
+
+function approvalInputValue(value: unknown): string {
+  return isString(value) ? value : (JSON.stringify(value) ?? "");
+}
+
+// Codex sends the input of the call with its consent request: `tool_params_display` when it has a
+// list to show, and the raw `tool_params` always.
+// The person must be able to read a recipient, so this masks secrets only, not email addresses.
+function codexToolApprovalInput(meta: DynamicRecord | null): string | null {
+  if (getString(meta, "codex_approval_kind") !== CODEX_MCP_TOOL_CALL_APPROVAL_KIND) return null;
+  const shown = getArray(meta, "tool_params_display").flatMap((entry) => {
+    const name = getString(entry, "display_name") ?? getString(entry, "name");
+    return isRecord(entry) && name ? [`${name}: ${approvalInputValue(entry.value)}`] : [];
+  });
+  const lines =
+    shown.length > 0
+      ? shown
+      : Object.entries(getRecord(meta, "tool_params") ?? {}).map(
+          ([name, value]) => `${name}: ${approvalInputValue(value)}`,
+        );
+  return lines.length > 0 ? cutApprovalInput(redactSecrets(lines.join("\n"))) : null;
+}
+
 function elicitationConsentQuestion(params: unknown, serverName: string | null): AgentPromptQuestion | null {
   const message = getString(params, "message")?.trim();
   if (!message) return null;
+  const input = codexToolApprovalInput(getRecord(params, "_meta"));
   const subject = serverName === COMPUTER_USE_MCP_SERVER_NAME ? "Computer Use" : (serverName ?? "this plugin");
   const persistence = getArray(getRecord(params, "_meta"), "persist").filter(isString);
   return {
     id: MCP_ELICITATION_DECISION_QUESTION_ID,
     header: subject.slice(0, INPUT_LIMITS.promptHeader),
     question: message.slice(0, INPUT_LIMITS.promptQuestion),
+    ...(input ? { detail: input } : {}),
     isSecret: false,
     options: [
       { label: MCP_ELICITATION_ALLOW_ONCE, description: `Allow this ${subject} request.` },
@@ -268,8 +303,6 @@ export function codexAppNeedsAutoReview(item: unknown): boolean {
     return lower.includes("automatic approval review") && lower.includes("full access");
   });
 }
-
-const CODEX_MCP_TOOL_CALL_APPROVAL_KIND = "mcp_tool_call";
 
 export const MCP_TOOL_CONSENT_ALLOW_ONCE: Record<string, string[]> = {
   [MCP_ELICITATION_DECISION_QUESTION_ID]: [MCP_ELICITATION_ALLOW_ONCE],
